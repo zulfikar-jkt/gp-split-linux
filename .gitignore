@@ -1,0 +1,8 @@
+config.conf
+.cookie_cache.json
+.gpclient-cookie.json
+*.log
+.run/
+__pycache__/
+*.pyc
+*.tar.gz

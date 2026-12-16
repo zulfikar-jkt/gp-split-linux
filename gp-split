@@ -1,0 +1,1886 @@
+#!/usr/bin/env python3
+"""
+gp-split - Headless GlobalProtect Split-Tunnel VPN CLI untuk Linux (Ubuntu 22.04 / 24.04).
+Menggunakan openconnect (--protocol=gp) + custom vpnc-split.sh agar hanya IP whitelist
+yang melewati VPN (default route 0.0.0.0/0 dan /etc/resolv.conf tidak disentuh -> aman via SSH).
+Tanpa dependency pip (100% Python 3 stdlib).
+"""
+
+import argparse
+import base64
+import getpass
+import html as html_lib
+import http.cookiejar
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+
+APP_NAME = "gp-split-vpn"
+APP_VERSION = "1.0.0"
+DEFAULT_PORTAL = "vpn.example.com"
+DEFAULT_GATEWAY = ""
+SERVICE_NAME = "gp-split-vpn"
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+)
+NON_SPA_UA = "python-requests/2.32.5"
+GP_CLIENT_VERSION = "6.3.3-650"
+GP_CLIENT_VERSION_LINUX = "6.3.3-619"
+GP_CLIENT_UA = "PAN GlobalProtect"
+GP_CAS_DATA_B64 = "eyJjYXNfZW1iZWRkZWRfYnJvd3NlciI6InllcyJ9"
+
+CALLBACK_RE = re.compile(r"(globalprotectcallback:[^\s\"'<>\\]+)", re.I)
+META_REFRESH_RE = re.compile(r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[\"']?[^>]*>", re.I)
+FORM_BLOCK_RE = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.I | re.S)
+INPUT_TAG_RE = re.compile(r"<input\b([^>]*)>", re.I)
+ATTR_RE = re.compile(r'([a-zA-Z0-9_:\-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))')
+TITLE_RE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+AAD_ERR_RE = re.compile(r"AADSTS\d+")
+KMSI_CFG_RE = re.compile(r"\$Config\s*=\s*(\{.*?\});\s*\r?\n", re.S)
+ISAM_JS_ERR_RE = re.compile(r'if\s*\(\s*"([^"]*)"\s*==\s*""\s*\)')
+ISAM_ERR_BOX_RE = re.compile(r'id=["\']error-box["\'][^>]*>(.*?)</div>', re.I | re.S)
+ISAM_CODE_RE = re.compile(r"\b(?:HPDIA|DPWWA)[0-9A-Z]{4,6}\b[^\n<]{0,120}")
+JS_REDIRECT_RE = re.compile(
+    r"""(?:window\.|top\.|document\.)?location(?:\.href\s*=|\s*=|\.replace\s*\(|\.assign\s*\()\s*["']([^"']+)["']""",
+    re.I,
+)
+
+
+class AuthCredentialError(Exception):
+    pass
+
+
+class AuthFlowError(Exception):
+    pass
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def base_dir():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+def default_paths():
+    root = base_dir()
+    run_dir = "/run/gp-split-vpn" if os.path.isdir("/run") and os.access("/run", os.W_OK) else os.path.join(root, ".run")
+    return {
+        "root": root,
+        "config": os.path.join(root, "config.conf"),
+        "whitelist": os.path.join(root, "whitelist.conf"),
+        "vpnc_script": os.path.join(root, "vpnc-split.sh"),
+        "cookie_cache": os.path.join(root, ".cookie_cache.json"),
+        "gpclient_cache": os.path.join(root, ".gpclient-cookie.json"),
+        "log_file": os.path.join(root, "gp-split.log"),
+        "run_dir": run_dir,
+        "pid_file": os.path.join(run_dir, "gp-split.pid"),
+        "gpclient_lock": os.path.join(run_dir, "gpclient.lock"),
+        "state_file": os.path.join(run_dir, "state.env"),
+    }
+
+
+def log(msg, log_file=None):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    if log_file:
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Config & Whitelist Parsing
+# ---------------------------------------------------------------------------
+
+def parse_kv_file(path):
+    cfg = {
+        "portal": DEFAULT_PORTAL,
+        "gateway": DEFAULT_GATEWAY,
+        "email": "",
+        "username": "",
+        "password": "",
+        "use_cookie_cache": "true",
+        "auto_reconnect": "true",
+        "max_retries": "10",
+        "auth_mode": "auto",
+        "os_type": "win",
+        "extra_openconnect_args": "",
+    }
+    if not os.path.isfile(path):
+        return cfg
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            raw_no_nl = raw.rstrip("\r\n")
+            stripped = raw_no_nl.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "=" not in raw_no_nl:
+                continue
+            k, v = raw_no_nl.split("=", 1)
+            k = k.strip().lower()
+            if k == "password":
+                # Pertahankan karakter persis password (jangan strip spasi atau tanda kutip)
+                cfg[k] = v
+            else:
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                    v = v[1:-1]
+                cfg[k] = v
+    return cfg
+
+
+def as_bool(val, default=True):
+    if val is None or val == "":
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+def as_int(val, default=10):
+    try:
+        return int(str(val).strip())
+    except (ValueError, TypeError):
+        return default
+
+
+def parse_whitelist_file(path):
+    """Returns (valid_entries, errors). Each valid entry is (cidr, note)."""
+    valid = []
+    errors = []
+    seen = set()
+    if not os.path.isfile(path):
+        return valid, errors
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            note = ""
+            if "#" in stripped:
+                left, note = stripped.split("#", 1)
+                left = left.strip()
+                note = note.strip()
+            else:
+                parts = stripped.split(None, 1)
+                left = parts[0]
+                note = parts[1].strip() if len(parts) > 1 else ""
+            if not left:
+                continue
+            try:
+                if "/" in left:
+                    net = ipaddress.IPv4Network(left, strict=False)
+                else:
+                    ip = ipaddress.IPv4Address(left)
+                    net = ipaddress.IPv4Network(f"{ip}/32", strict=False)
+                cidr = str(net)
+                if cidr not in seen:
+                    seen.add(cidr)
+                    valid.append((cidr, note))
+            except ValueError:
+                errors.append(f"Baris {lineno}: IP/CIDR tidak valid '{left}'")
+    return valid, errors
+
+
+# ---------------------------------------------------------------------------
+# HTML / SAML / GlobalProtect XML Helpers (ported from verified SamlAuth.cs)
+# ---------------------------------------------------------------------------
+
+def parse_attributes(tag_attrs):
+    attrs = {}
+    if not tag_attrs:
+        return attrs
+    for m in ATTR_RE.finditer(tag_attrs):
+        k = m.group(1).strip().lower()
+        v = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+        attrs[k] = html_lib.unescape(v or "")
+    return attrs
+
+
+def extract_callback(text):
+    if not text:
+        return None
+    m = CALLBACK_RE.search(text)
+    return html_lib.unescape(m.group(1)) if m else None
+
+
+def extract_isam_error(html_text):
+    if not html_text:
+        return ""
+    m = ISAM_JS_ERR_RE.search(html_text)
+    if m and m.group(1).strip():
+        return html_lib.unescape(m.group(1).strip())
+    m2 = ISAM_ERR_BOX_RE.search(html_text)
+    if m2:
+        cleaned = re.sub(r"<[^>]+>", " ", m2.group(1))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned:
+            return html_lib.unescape(cleaned)
+    m3 = ISAM_CODE_RE.search(html_text)
+    if m3:
+        return html_lib.unescape(re.sub(r"\s+", " ", m3.group(0)).strip())
+    return ""
+
+
+def extract_visible_text_snippet(html_text, max_len=240):
+    if not html_text:
+        return ""
+    body = re.sub(r"<(script|style|head)\b[^>]*>.*?</\1>", " ", html_text, flags=re.I | re.S)
+    body = re.sub(r"<[^>]+>", " ", body)
+    body = html_lib.unescape(re.sub(r"\s+", " ", body)).strip()
+    if len(body) > max_len:
+        body = body[:max_len] + "..."
+    return body
+
+
+def extract_js_redirect(html_text):
+    if not html_text:
+        return None
+    for m in JS_REDIRECT_RE.finditer(html_text):
+        url = html_lib.unescape(m.group(1).strip())
+        if url and not url.startswith(("#", "javascript:")):
+            return url
+    return None
+
+
+def extract_meta_refresh(html_text):
+    if not html_text:
+        return None
+    m = META_REFRESH_RE.search(html_text)
+    if not m:
+        return None
+    attrs = parse_attributes(m.group(0))
+    content = attrs.get("content", "")
+    um = re.search(r"url\s*=\s*(.+)$", content, re.I)
+    if not um:
+        return None
+    return um.group(1).strip().strip("\"'")
+
+
+def parse_forms(html_text):
+    forms = []
+    if not html_text:
+        return forms
+    for fm in FORM_BLOCK_RE.finditer(html_text):
+        f_attrs = parse_attributes(fm.group(1))
+        action = f_attrs.get("action", "")
+        method = (f_attrs.get("method", "GET") or "GET").strip().upper()
+        inputs = []
+        for im in INPUT_TAG_RE.finditer(fm.group(2)):
+            i_attrs = parse_attributes(im.group(1))
+            name = i_attrs.get("name", "")
+            if name:
+                inputs.append((name, i_attrs.get("value", "")))
+        forms.append({"action": action, "method": method, "inputs": inputs})
+    return forms
+
+
+def parse_gp_callback_uri(callback_uri):
+    """
+    Parse globalprotectcallback:<payload> into dict with keys:
+      username, prelogin_cookie, portal_userauthcookie, token
+    Handles:
+      - globalprotectcallback:cas-as=1&un=...&token=...  (Prisma Access CAS -> token)
+      - globalprotectcallback:<base64 of XML or query string>
+    """
+    result = {"username": "", "prelogin_cookie": "", "portal_userauthcookie": "", "token": ""}
+    if not callback_uri:
+        return result
+    payload = callback_uri
+    if payload.lower().startswith("globalprotectcallback:"):
+        payload = payload[len("globalprotectcallback:"):]
+    payload = payload.strip().lstrip("/")
+
+    def try_extract_text(txt):
+        if "<prelogin-cookie>" in txt or "<saml-username>" in txt or "<portal-userauthcookie>" in txt:
+            for tag, key in (
+                ("prelogin-cookie", "prelogin_cookie"),
+                ("saml-username", "username"),
+                ("portal-userauthcookie", "portal_userauthcookie"),
+            ):
+                m = re.search(rf"<{tag}>(.*?)</{tag}>", txt, re.I | re.S)
+                if m and m.group(1).strip():
+                    result[key] = html_lib.unescape(m.group(1).strip())
+            return bool(result["prelogin_cookie"] or result["portal_userauthcookie"] or result["token"])
+        if "=" in txt and ("token=" in txt or "prelogin-cookie=" in txt or "portal-userauthcookie=" in txt or "un=" in txt):
+            qs = urllib.parse.parse_qs(txt, keep_blank_values=True)
+            if "un" in qs and qs["un"][0]:
+                result["username"] = qs["un"][0]
+            if "saml-username" in qs and qs["saml-username"][0]:
+                result["username"] = qs["saml-username"][0]
+            if "token" in qs and qs["token"][0]:
+                result["token"] = qs["token"][0]
+            if "prelogin-cookie" in qs and qs["prelogin-cookie"][0]:
+                result["prelogin_cookie"] = qs["prelogin-cookie"][0]
+            if "portal-userauthcookie" in qs and qs["portal-userauthcookie"][0]:
+                result["portal_userauthcookie"] = qs["portal-userauthcookie"][0]
+            return bool(result["prelogin_cookie"] or result["portal_userauthcookie"] or result["token"])
+        return False
+
+    if try_extract_text(payload):
+        return result
+
+    # Try URL-unquoted payload
+    unquoted = urllib.parse.unquote(payload)
+    if unquoted != payload and try_extract_text(unquoted):
+        return result
+
+    # Try base64 decoding (standard or URL-safe)
+    for raw_candidate in (payload, unquoted):
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                padded = raw_candidate + "=" * ((4 - len(raw_candidate) % 4) % 4)
+                decoded = decoder(padded).decode("utf-8", errors="ignore")
+                if try_extract_text(decoded):
+                    return result
+            except Exception:
+                pass
+
+    return result
+
+
+def parse_prelogin_xml(xml_text):
+    root = ET.fromstring(xml_text)
+    status = (root.findtext("status") or "").strip()
+    msg = (root.findtext("msg") or "").strip()
+    saml_method = (
+        root.findtext("saml-auth-method")
+        or root.findtext("saml-request-method")
+        or ""
+    ).strip().upper()
+    saml_req_b64 = (root.findtext("saml-request") or "").strip()
+    saml_decoded = ""
+    if saml_req_b64:
+        padded = saml_req_b64 + "=" * ((4 - len(saml_req_b64) % 4) % 4)
+        saml_decoded = base64.b64decode(padded).decode("utf-8", errors="replace")
+    return {
+        "status": status,
+        "msg": msg,
+        "saml_method": saml_method,
+        "saml_decoded": saml_decoded,
+    }
+
+
+def parse_portal_config_xml(xml_text, preferred_gateway=""):
+    root = ET.fromstring(xml_text)
+    portal_cookie = (root.findtext(".//portal-userauthcookie") or "").strip()
+    if portal_cookie.lower() == "empty":
+        portal_cookie = ""
+    prelogon_cookie = (root.findtext(".//portal-prelogonuserauthcookie") or "").strip()
+    if prelogon_cookie.lower() == "empty":
+        prelogon_cookie = ""
+
+    gateways = []
+    for entry in root.findall(".//gateways/external/list/entry"):
+        host = (entry.attrib.get("name") or "").strip()
+        desc = (entry.findtext("description") or "").strip()
+        if host:
+            gateways.append({"host": host, "description": desc})
+
+    chosen = None
+    pref = (preferred_gateway or "").strip().lower()
+    if pref:
+        for gw in gateways:
+            if gw["host"].lower() == pref or gw["description"].lower() == pref or pref in gw["description"].lower() or pref in gw["host"].lower():
+                chosen = gw
+                break
+    if chosen is None and gateways:
+        chosen = gateways[0]
+
+    return {
+        "portal_userauthcookie": portal_cookie,
+        "portal_prelogonuserauthcookie": prelogon_cookie,
+        "gateways": gateways,
+        "selected_gateway": chosen,
+    }
+
+
+def parse_gateway_jnlp_cookie(xml_text, computer):
+    """
+    Parse respons XML <jnlp> dari /ssl-vpn/login.esp menjadi string cookie
+    yang diterima langsung oleh `openconnect --protocol=gp --cookie-on-stdin`
+    (sehingga openconnect melewati prelogin.esp & login.esp sepenuhnya!).
+    """
+    root = ET.fromstring(xml_text)
+    if root.tag.lower() != "jnlp":
+        raise AuthFlowError(f"Respons gateway login bukan JNLP (tag={root.tag}).")
+    status = root.attrib.get("status")
+    if status and status.lower() != "success":
+        raise AuthFlowError(f"Gateway login ditolak (status={status}).")
+
+    app_desc = root.find("application-desc")
+    if app_desc is None:
+        raise AuthFlowError("Respons JNLP gateway tidak memiliki <application-desc>.")
+
+    args = [(el.text or "").strip() for el in app_desc.findall("argument")]
+
+    def arg_at(idx):
+        if idx < len(args):
+            val = args[idx]
+            if val and val.lower() not in ("(null)", "-1"):
+                return val
+        return ""
+
+    authcookie = arg_at(1)
+    user = arg_at(4)
+    if not authcookie or not user:
+        raise AuthFlowError("Respons JNLP gateway tidak berisi authcookie / user.")
+
+    params = [("authcookie", authcookie)]
+    for idx, key in (
+        (2, "persistent-cookie"),
+        (3, "portal"),
+        (4, "user"),
+        (7, "domain"),
+        (15, "preferred-ip"),
+        (18, "preferred-ipv6"),
+    ):
+        val = arg_at(idx)
+        if val:
+            params.append((key, val))
+    params.append(("computer", computer))
+    return urllib.parse.urlencode(params)
+
+
+def _http_ua_for(url):
+    if url and "login.microsoftonline.com" in url.lower():
+        return NON_SPA_UA
+    return BROWSER_UA
+
+
+def _resolve_url(base_url, rel):
+    if not rel:
+        return base_url
+    if rel.lower().startswith("globalprotectcallback:"):
+        return rel
+    return urllib.parse.urljoin(base_url, rel)
+
+
+def _send_http(opener, method, url, referer=None, form_fields=None, user_agent=None, timeout=25):
+    target_url = url
+    data = None
+    if method == "GET" and form_fields:
+        qs = urllib.parse.urlencode(form_fields)
+        target_url += ("&" if "?" in target_url else "?") + qs
+    elif method == "POST" and form_fields is not None:
+        data = urllib.parse.urlencode(form_fields).encode("utf-8")
+
+    headers = {"User-Agent": user_agent or _http_ua_for(target_url)}
+    if referer:
+        headers["Referer"] = referer
+    if data is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    req = urllib.request.Request(target_url, data=data, headers=headers, method=method)
+    try:
+        resp = opener.open(req, timeout=timeout)
+        status = resp.getcode()
+        resp_headers = dict((k.lower(), v) for k, v in resp.headers.items())
+        body = resp.read().decode("utf-8", errors="replace")
+        return status, resp_headers, body
+    except urllib.error.HTTPError as e:
+        status = e.code
+        resp_headers = dict((k.lower(), v) for k, v in e.headers.items())
+        body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        return status, resp_headers, body
+
+
+def _gp_os_profile(os_type="win"):
+    is_win = (os_type or "win").lower().startswith("win")
+    return {
+        "is_win": is_win,
+        "clientos": "Windows" if is_win else "Linux",
+        "os_version": "Microsoft Windows 11 Pro , 64-bit" if is_win else "Linux Ubuntu 24.04.3 LTS",
+        "clientgpversion": GP_CLIENT_VERSION if is_win else GP_CLIENT_VERSION_LINUX,
+        "saml_password": "" if is_win else "SAMLPASS",
+        "default_browser": "1" if is_win else "4",
+    }
+
+
+def _runtime_host_id():
+    # Match yuezk/GlobalProtect-openconnect unix host-id resolution order
+    for path in ("/sys/class/dmi/id/product_uuid", "/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            raw = open(path, "r", encoding="utf-8").read().strip().lower()
+            if not raw:
+                continue
+            if len(raw) == 32 and "-" not in raw:
+                raw = f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}"
+            return str(uuid.UUID(raw))
+        except Exception:
+            continue
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, socket.gethostname() or "linux-host"))
+
+
+def _projected_host_id(os_type="win", seed=None):
+    base = seed or _runtime_host_id()
+    prof = _gp_os_profile(os_type)
+    if prof["is_win"]:
+        return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{base}-os-profile-Windows-host-id"))
+    return base
+
+
+def gp_prelogin(portal_host, os_type="win", host_id=None):
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    prof = _gp_os_profile(os_type)
+    eff_host_id = host_id or _projected_host_id(os_type)
+    params = [
+        ("tmp", "tmp"),
+        ("clientVer", "4100"),
+        ("clientos", prof["clientos"]),
+        ("os-version", prof["os_version"]),
+        ("host-id", eff_host_id),
+        ("ipv6-support", "yes"),
+        ("default-browser", prof["default_browser"]),
+        ("cas-support", "yes"),
+        ("data", GP_CAS_DATA_B64),
+    ]
+    base_url = f"https://{portal_host}/global-protect/prelogin.esp"
+    if prof["is_win"]:
+        params.append(("kerberos-support", "yes"))
+        url = base_url + "?" + urllib.parse.urlencode(params)
+        status, _, body = _send_http(opener, "POST", url, form_fields=[], user_agent=GP_CLIENT_UA)
+    else:
+        status, _, body = _send_http(opener, "POST", base_url, form_fields=params, user_agent=GP_CLIENT_UA)
+    if status != 200 or not body:
+        raise AuthFlowError(f"Prelogin gagal ke {portal_host} (HTTP {status}).")
+    return parse_prelogin_xml(body)
+
+
+def gp_get_portal_config(
+    portal_host,
+    username,
+    prelogin_cookie="",
+    portal_userauthcookie="",
+    token="",
+    preferred_gateway="",
+    os_type="win",
+    host_id=None,
+):
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    url = f"https://{portal_host}/global-protect/getconfig.esp"
+    prof = _gp_os_profile(os_type)
+    eff_host_id = host_id or _projected_host_id(os_type)
+    swg_nonce = secrets.token_hex(16) if prof["is_win"] else "0"
+    fields = [
+        ("user", username),
+        ("passwd", prof["saml_password"]),
+        ("prelogin-cookie", prelogin_cookie or ""),
+        ("portal-userauthcookie", portal_userauthcookie or "empty"),
+        ("portal-prelogonuserauthcookie", "empty"),
+        ("token", token or ""),
+        ("inputStr", ""),
+        ("ok", "Login"),
+        ("clientVer", "4100"),
+        ("clientos", prof["clientos"]),
+        ("clientgpversion", prof["clientgpversion"]),
+        ("computer", socket.gethostname()),
+        ("os-version", prof["os_version"]),
+        ("host-id", eff_host_id),
+        ("ipv6-support", "yes"),
+        ("serialno", eff_host_id),
+        ("csc-digest", ""),
+        ("config-digest", ""),
+        ("csc-support", "no"),
+        ("host", portal_host),
+        ("swg-auth-token", "0"),
+        ("swg-nonce", swg_nonce),
+    ]
+    status, resp_headers, body = _send_http(opener, "POST", url, form_fields=fields, user_agent=GP_CLIENT_UA)
+    if status != 200 or not body:
+        snippet = re.sub(r"\s+", " ", (body or ""))[:160]
+        gp_hdr = resp_headers.get("x-private-pan-globalprotect", "")
+        extra = f" [{gp_hdr}]" if gp_hdr else ""
+        raise AuthFlowError(f"getconfig.esp gagal (HTTP {status}{extra}): {snippet}")
+    return parse_portal_config_xml(body, preferred_gateway=preferred_gateway)
+
+
+def gp_gateway_login(
+    gateway_host,
+    username,
+    portal_userauthcookie="",
+    portal_prelogonuserauthcookie="",
+    prelogin_cookie="",
+    token="",
+    os_type="win",
+    host_id=None,
+):
+    """
+    Login langsung ke /ssl-vpn/login.esp pada gateway dan kembalikan JNLP authcookie string
+    untuk `openconnect --protocol=gp --cookie-on-stdin`.
+    """
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+    url = f"https://{gateway_host}/ssl-vpn/login.esp"
+    prof = _gp_os_profile(os_type)
+    eff_host_id = host_id or _projected_host_id(os_type)
+    computer = socket.gethostname()
+    fields = [
+        ("user", username),
+        ("passwd", prof["saml_password"]),
+        ("prelogin-cookie", prelogin_cookie or ""),
+        ("portal-userauthcookie", portal_userauthcookie or "empty"),
+        ("portal-prelogonuserauthcookie", portal_prelogonuserauthcookie or "empty"),
+        ("token", token or ""),
+        ("prot", "https:"),
+        ("jnlpReady", "jnlpReady"),
+        ("ok", "Login"),
+        ("direct", "yes"),
+        ("ipv6-support", "yes"),
+        ("clientVer", "4100"),
+        ("clientos", prof["clientos"]),
+        ("computer", computer),
+        ("inputStr", ""),
+        ("os-version", prof["os_version"]),
+        ("server", gateway_host),
+        ("host-id", eff_host_id),
+        ("serialno", eff_host_id),
+        ("preferred-ip", ""),
+        ("preferred-ipv6", ""),
+        ("clientgpversion", prof["clientgpversion"]),
+        ("host", gateway_host),
+        ("gw", gateway_host),
+        ("gateway-name", gateway_host),
+        ("internal", "no"),
+        ("selection-type", "manual"),
+        ("client-ipv6", ""),
+    ]
+    status, resp_headers, body = _send_http(opener, "POST", url, form_fields=fields, user_agent=GP_CLIENT_UA)
+    if status != 200 or not body:
+        snippet = re.sub(r"\s+", " ", (body or ""))[:160]
+        gp_hdr = resp_headers.get("x-private-pan-globalprotect", "")
+        extra = f" [{gp_hdr}]" if gp_hdr else ""
+        raise AuthFlowError(f"Gateway /ssl-vpn/login.esp gagal (HTTP {status}{extra}): {snippet}")
+    return parse_gateway_jnlp_cookie(body, computer)
+
+
+def perform_headless_saml(portal_host, email, username, password, os_type="win", logger=None):
+    """
+    Menjalankan prelogin.esp -> Entra ID + ISAM SAML headless.
+    Mengembalikan dict: {username, prelogin_cookie, portal_userauthcookie, callback_uri}.
+    """
+    pre = gp_prelogin(portal_host, os_type=os_type)
+    if not pre["saml_decoded"]:
+        raise AuthFlowError(f"Portal {portal_host} tidak mengembalikan saml-request (status={pre['status']} msg={pre['msg']}).")
+
+    jar = http.cookiejar.CookieJar()
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        NoRedirectHandler(),
+        urllib.request.HTTPCookieProcessor(jar),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+
+    portal_base = f"https://{portal_host}/global-protect/prelogin.esp"
+    decoded = pre["saml_decoded"].strip()
+
+    if pre["saml_method"] == "REDIRECT" or decoded.lower().startswith(("http://", "https://")):
+        start_url = decoded
+        if email and "login.microsoftonline.com" in start_url.lower() and "samlrequest=" in start_url.lower() and "login_hint=" not in start_url.lower():
+            start_url += "&login_hint=" + urllib.parse.quote(email, safe="")
+        current_url = start_url
+        status, headers, html_text = _send_http(opener, "GET", current_url)
+    else:
+        # POST HTML form embedded directly in <saml-request>
+        current_url = portal_base
+        status, headers, html_text = 200, {}, decoded
+
+    submitted_credentials = False
+    pre_login_url = None
+    isam_success_recovered = False
+
+    def check_headers_for_cookie(hdrs):
+        pc = hdrs.get("prelogin-cookie", "").strip()
+        uc = hdrs.get("portal-userauthcookie", "").strip()
+        su = hdrs.get("saml-username", "").strip()
+        if pc or (uc and uc.lower() != "empty"):
+            return {
+                "username": su or email or username,
+                "prelogin_cookie": pc,
+                "portal_userauthcookie": "" if uc.lower() == "empty" else uc,
+                "token": "",
+                "callback_uri": "",
+            }
+        return None
+
+    for step in range(25):
+        hdr_hit = check_headers_for_cookie(headers)
+        if hdr_hit:
+            if logger:
+                logger(f"SAML selesai di step {step + 1} (response headers).")
+            return hdr_hit
+
+        if status in (301, 302, 303, 307, 308) and headers.get("location"):
+            loc = _resolve_url(current_url, headers["location"])
+            if loc.lower().startswith("globalprotectcallback:"):
+                parsed = parse_gp_callback_uri(loc)
+                parsed["username"] = parsed["username"] or email or username
+                parsed["callback_uri"] = loc
+                if logger:
+                    logger(f"SAML selesai di step {step + 1} (redirect callback).")
+                return parsed
+            if email and "login.microsoftonline.com" in loc.lower() and "samlrequest=" in loc.lower() and "login_hint=" not in loc.lower():
+                loc += "&login_hint=" + urllib.parse.quote(email, safe="")
+            current_url = loc
+            status, headers, html_text = _send_http(opener, "GET", current_url)
+            continue
+
+        cb = extract_callback(html_text)
+        if cb:
+            parsed = parse_gp_callback_uri(cb)
+            parsed["username"] = parsed["username"] or email or username
+            parsed["callback_uri"] = cb
+            if logger:
+                logger(f"SAML selesai di step {step + 1} (body callback).")
+            return parsed
+
+        # Cek tag XML <prelogin-cookie> langsung di body (beberapa portal GP mengembalikannya langsung)
+        if "<prelogin-cookie>" in html_text:
+            parsed = parse_gp_callback_uri(html_text)
+            if parsed["prelogin_cookie"]:
+                parsed["username"] = parsed["username"] or email or username
+                parsed["callback_uri"] = ""
+                if logger:
+                    logger(f"SAML selesai di step {step + 1} (XML body).")
+                return parsed
+
+        meta_ref = extract_meta_refresh(html_text)
+        if meta_ref:
+            target = _resolve_url(current_url, meta_ref)
+            if target.lower().startswith("globalprotectcallback:"):
+                parsed = parse_gp_callback_uri(target)
+                parsed["username"] = parsed["username"] or email or username
+                parsed["callback_uri"] = target
+                if logger:
+                    logger(f"SAML selesai di step {step + 1} (meta refresh callback).")
+                return parsed
+
+        forms = parse_forms(html_text)
+
+        # 1. Cek form login ISAM (/pkmslogin.form atau username + password)
+        passport_form = None
+        for f in forms:
+            names_lower = {k.lower() for k, _ in f["inputs"]}
+            if "/pkmslogin.form" in f["action"].lower() or ("username" in names_lower and "password" in names_lower):
+                passport_form = f
+                break
+
+        if passport_form is not None:
+            if submitted_credentials:
+                server_err = extract_isam_error(html_text)
+                detail = f" Pesan server: {server_err}" if server_err else ""
+                raise AuthCredentialError(
+                    f"Login ditolak (HTTP {status}).{detail} Dihentikan otomatis agar akun tidak ter-lock."
+                )
+            if not username or not password:
+                raise AuthCredentialError("Cookie expired/belum ada dan username/password belum diisi di config.conf.")
+
+            field_map = {}
+            for k, v in passport_form["inputs"]:
+                field_map[k] = v
+            field_map["username"] = username
+            field_map["password"] = password
+            post_fields = list(field_map.items())
+
+            submitted_credentials = True
+            pre_login_url = current_url
+            action_url = _resolve_url(current_url, passport_form["action"] or "/pkmslogin.form")
+            if logger:
+                logger(f"Mengirim kredensial ke {action_url}...")
+            prev_url = current_url
+            current_url = action_url
+            status, headers, html_text = _send_http(opener, "POST", current_url, referer=prev_url, form_fields=post_fields)
+            continue
+
+        # 2. Cek form relay SAML / OIDC
+        relay_form = None
+        relay_keys = {"SAMLResponse", "SAMLRequest", "Token", "wctx", "wresult", "code"}
+        for f in forms:
+            if any(k in relay_keys for k, _ in f["inputs"]):
+                relay_form = f
+                break
+        if relay_form is None and len(forms) == 1 and ".submit(" in html_text.lower():
+            relay_form = forms[0]
+
+        if relay_form is not None:
+            action_url = _resolve_url(current_url, relay_form["action"])
+            prev_url = current_url
+            current_url = action_url
+            method = "POST" if relay_form["method"] == "POST" else "GET"
+            status, headers, html_text = _send_http(opener, method, current_url, referer=prev_url, form_fields=relay_form["inputs"])
+            continue
+
+        # 3. Cek prompt KMSI Entra ID ("Stay signed in?")
+        if "KmsiInterrupt" in html_text:
+            m_cfg = KMSI_CFG_RE.search(html_text)
+            if m_cfg:
+                cfg_obj = json.loads(m_cfg.group(1))
+                url_post = str(cfg_obj.get("urlPost") or "/kmsi")
+                sft_name = str(cfg_obj.get("sFTName") or "flowToken")
+                kmsi_url = _resolve_url(current_url, url_post)
+                kmsi_fields = [
+                    ("LoginOptions", "3"),
+                    ("type", "28"),
+                    ("ctx", str(cfg_obj.get("sCtx") or "")),
+                    (sft_name, str(cfg_obj.get("sFT") or "")),
+                    ("canary", str(cfg_obj.get("canary") or "")),
+                    ("hpgrequestid", str(cfg_obj.get("sessionId") or cfg_obj.get("hpgrequestid") or "")),
+                    ("i19", ""),
+                ]
+                if logger:
+                    logger("Menjawab prompt KMSI Entra ID...")
+                prev_url = current_url
+                current_url = kmsi_url
+                status, headers, html_text = _send_http(
+                    opener, "POST", current_url, referer=prev_url, form_fields=kmsi_fields, user_agent=BROWSER_UA
+                )
+                continue
+
+        # 4. Meta refresh redirect biasa
+        if meta_ref:
+            target = _resolve_url(current_url, meta_ref)
+            prev_url = current_url
+            current_url = target
+            status, headers, html_text = _send_http(opener, "GET", current_url, referer=prev_url)
+            continue
+
+        # 5. JavaScript redirect (mis. halaman login_success ISAM / Application Gateway)
+        js_redir = extract_js_redirect(html_text)
+        if js_redir:
+            target = _resolve_url(current_url, js_redir)
+            if target.lower().startswith("globalprotectcallback:"):
+                parsed = parse_gp_callback_uri(target)
+                parsed["username"] = parsed["username"] or email or username
+                parsed["callback_uri"] = target
+                if logger:
+                    logger(f"SAML selesai di step {step + 1} (JS redirect callback).")
+                return parsed
+            prev_url = current_url
+            current_url = target
+            status, headers, html_text = _send_http(opener, "GET", current_url, referer=prev_url)
+            continue
+
+        # 5b. Halaman "Your login was successful." ISAM / Application Gateway tanpa 302
+        if (
+            submitted_credentials
+            and pre_login_url
+            and not isam_success_recovered
+            and status == 200
+            and "login was successful" in html_text.lower()
+        ):
+            isam_success_recovered = True
+            if logger:
+                logger(f"ISAM login_success tanpa redirect; melanjutkan ke {pre_login_url}...")
+            prev_url = current_url
+            current_url = pre_login_url
+            status, headers, html_text = _send_http(opener, "GET", current_url, referer=prev_url)
+            continue
+
+        # 6. Halaman error ISAM (tanpa form ulang, mis. account locked / invalid login / session error)
+        isam_err = extract_isam_error(html_text)
+        if isam_err and submitted_credentials:
+            raise AuthCredentialError(
+                f"Login ditolak ISAM (HTTP {status}): {isam_err}. Dihentikan otomatis agar akun tidak ter-lock."
+            )
+
+        tm = TITLE_RE.search(html_text)
+        title = tm.group(1).strip() if tm else "(no title)"
+        am = AAD_ERR_RE.search(html_text)
+        aad = f" ({am.group(0)})" if am else ""
+        snippet = extract_visible_text_snippet(html_text)
+        detail = f" | isi='{snippet}'" if snippet else ""
+        raise AuthFlowError(
+            f"Halaman SAML tidak dikenali di step {step + 1}: url={current_url} status={status} title='{title}'{aad}{detail}"
+        )
+
+    raise AuthFlowError("Terlalu banyak redirect SAML (>25 step) tanpa callback.")
+
+
+# ---------------------------------------------------------------------------
+# Cookie Cache Storage
+# ---------------------------------------------------------------------------
+
+def load_cookie_cache(path):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("portal_userauthcookie") and data.get("gateway_host"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_cookie_cache(path, portal, username, gateway_host, gateway_desc, portal_cookie):
+    payload = {
+        "portal": portal,
+        "username": username,
+        "gateway_host": gateway_host,
+        "gateway_desc": gateway_desc,
+        "portal_userauthcookie": portal_cookie,
+        "saved_at": int(time.time()),
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def load_gpclient_cache(path):
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("auth_cookie") and data.get("server"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def clear_cookie_cache(path):
+    if os.path.isfile(path):
+        os.remove(path)
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# VPN Engine Runner (gpclient primary, openconnect fallback) & Split-Tunnel
+# ---------------------------------------------------------------------------
+
+def require_root(action):
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print(f"ERROR: Perintah '{action}' memerlukan hak root. Jalankan dengan: sudo {sys.argv[0]} {action}", file=sys.stderr)
+        sys.exit(1)
+
+
+def find_gpclient():
+    for cand in (shutil.which("gpclient"), "/usr/local/bin/gpclient", "/usr/bin/gpclient"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_openconnect():
+    return shutil.which("openconnect")
+
+
+def build_gpclient_command(
+    gpclient_bin,
+    vpnc_script,
+    cfg,
+    portal_host,
+    lock_file,
+    cookie_cache_path=None,
+    use_cookie_stdin=False,
+):
+    os_type = cfg.get("os_type", "win")
+    prof = _gp_os_profile(os_type)
+    gateway_pref = (cfg.get("gateway") or DEFAULT_GATEWAY).strip()
+    cmd = [
+        gpclient_bin,
+        "connect",
+        "--os", prof["clientos"],
+        "--client-version", prof["clientgpversion"],
+        "--interface", "tun0",
+        "--mtu", "1350",
+        "--lock-file", lock_file,
+        "--script", vpnc_script,
+    ]
+    if gateway_pref:
+        cmd.extend(["--gateway", gateway_pref])
+    else:
+        cmd.append("--auto-gateway")
+    if cookie_cache_path and as_bool(cfg.get("use_cookie_cache"), True):
+        cmd.extend(["--cookie-cache", cookie_cache_path])
+    if use_cookie_stdin:
+        cmd.append("--cookie-on-stdin")
+    extra = (cfg.get("extra_openconnect_args") or "").strip()
+    if extra:
+        for tok in extra.split():
+            if tok == "--no-dtls":
+                cmd.append("--no-dtls")
+            elif tok.startswith("--"):
+                cmd.append(tok)
+    cmd.append(portal_host)
+    return cmd
+
+
+def build_openconnect_command(
+    openconnect_bin,
+    vpnc_script,
+    cfg,
+    target_host,
+    username,
+    usergroup,
+    authgroup=None,
+    cookie_mode="cookie-on-stdin",
+):
+    os_type = cfg.get("os_type", "win")
+    prof = _gp_os_profile(os_type)
+    cmd = [
+        openconnect_bin,
+        "--protocol=gp",
+        f"--useragent={GP_CLIENT_UA}",
+        f"--version-string={prof['clientgpversion']}",
+        f"--os={os_type}",
+    ]
+    if cookie_mode == "cookie-on-stdin":
+        cmd.append("--cookie-on-stdin")
+    else:
+        cmd.append(f"--user={username}")
+        cmd.append(f"--usergroup={usergroup}")
+        cmd.append("--passwd-on-stdin")
+        if authgroup:
+            cmd.append(f"--authgroup={authgroup}")
+    cmd.extend([
+        f"--script={vpnc_script}",
+        "--non-inter",
+    ])
+    extra = (cfg.get("extra_openconnect_args") or "").strip()
+    if extra:
+        cmd.extend(extra.split())
+    cmd.append(target_host)
+    return cmd
+
+
+def acquire_session_params(cfg, paths, logger, allow_cache=True):
+    """
+    Menjalankan:
+      1. Cache portal-userauthcookie -> /ssl-vpn/login.esp -> JNLP authcookie (tanpa SAML ulang)
+      2. Atau SAML headless -> /global-protect/getconfig.esp -> /ssl-vpn/login.esp -> JNLP authcookie
+    Lalu mengembalikan dict untuk `openconnect --protocol=gp --cookie-on-stdin <gateway_host>`
+    sehingga openconnect melewati prelogin.esp sepenuhnya (kompatibel penuh dengan Prisma Access CAS >= 6.0).
+    """
+    portal = re.sub(r"^https?://", "", (cfg.get("portal") or DEFAULT_PORTAL).strip(), flags=re.I).rstrip("/")
+    gateway_pref = (cfg.get("gateway") or DEFAULT_GATEWAY).strip()
+    email = (cfg.get("email") or "").strip()
+    username = (cfg.get("username") or "").strip()
+    password = cfg.get("password") or ""
+    os_type = (cfg.get("os_type") or "win").strip()
+    use_cache = as_bool(cfg.get("use_cookie_cache"), True) and allow_cache
+
+    if use_cache:
+        cached = load_cookie_cache(paths["cookie_cache"])
+        if cached and cached.get("portal", "").lower() == portal.lower():
+            age_min = int((time.time() - cached.get("saved_at", 0)) / 60)
+            gw_host = cached["gateway_host"]
+            c_user = cached["username"]
+            logger(f"Memakai portal cookie cache (umur {age_min} menit) untuk login ke gateway {gw_host}...")
+            try:
+                jnlp_cookie = gp_gateway_login(
+                    gw_host,
+                    c_user,
+                    portal_userauthcookie=cached["portal_userauthcookie"],
+                    os_type=os_type,
+                )
+                return {
+                    "target_host": gw_host,
+                    "username": c_user,
+                    "cookie": jnlp_cookie,
+                    "cookie_mode": "cookie-on-stdin",
+                    "usergroup": "jnlp:cookie-on-stdin",
+                    "authgroup": None,
+                    "source": "cache-jnlp",
+                }
+            except Exception as ex:
+                logger(f"Cookie cache expired/ditolak gateway ({ex}); menghapus cache dan SAML login ulang...")
+                clear_cookie_cache(paths["cookie_cache"])
+
+    logger(f"Menjalankan SAML login headless ke {portal}...")
+    saml = perform_headless_saml(portal, email, username, password, os_type=os_type, logger=logger)
+    saml_user = saml.get("username") or email or username
+    prelogin_cookie = saml.get("prelogin_cookie") or ""
+    portal_cookie = saml.get("portal_userauthcookie") or ""
+    cas_token = saml.get("token") or ""
+
+    if not prelogin_cookie and not portal_cookie and not cas_token:
+        raise AuthFlowError("SAML selesai tetapi prelogin-cookie / portal-userauthcookie / token kosong.")
+
+    logger(f"Mengambil konfigurasi portal & daftar gateway dari {portal}/global-protect/getconfig.esp...")
+    gcfg = gp_get_portal_config(
+        portal,
+        saml_user,
+        prelogin_cookie=prelogin_cookie,
+        portal_userauthcookie=portal_cookie,
+        token=cas_token,
+        preferred_gateway=gateway_pref,
+        os_type=os_type,
+    )
+    sel = gcfg.get("selected_gateway")
+    if not sel or not sel.get("host"):
+        raise AuthFlowError("Portal tidak mengembalikan daftar gateway external.")
+
+    gw_host = sel["host"]
+    gw_desc = sel.get("description") or gw_host
+    portal_cookie = gcfg.get("portal_userauthcookie") or portal_cookie
+    prelogon_cookie = gcfg.get("portal_prelogonuserauthcookie") or ""
+
+    if portal_cookie and as_bool(cfg.get("use_cookie_cache"), True):
+        save_cookie_cache(paths["cookie_cache"], portal, saml_user, gw_host, gw_desc, portal_cookie)
+        logger(f"Portal cookie tersimpan (reusable ~8 jam). Gateway dipilih: {gw_desc} ({gw_host}).")
+    else:
+        logger(f"Gateway dipilih: {gw_desc} ({gw_host}).")
+
+    logger(f"Login ke gateway {gw_host}/ssl-vpn/login.esp untuk mendapatkan authcookie...")
+    jnlp_cookie = gp_gateway_login(
+        gw_host,
+        saml_user,
+        portal_userauthcookie=portal_cookie,
+        portal_prelogonuserauthcookie=prelogon_cookie,
+        prelogin_cookie="" if portal_cookie else prelogin_cookie,
+        token="" if portal_cookie else cas_token,
+        os_type=os_type,
+    )
+
+    return {
+        "target_host": gw_host,
+        "username": saml_user,
+        "cookie": jnlp_cookie,
+        "cookie_mode": "cookie-on-stdin",
+        "usergroup": "jnlp:cookie-on-stdin",
+        "authgroup": None,
+        "source": "saml-jnlp",
+    }
+
+
+def acquire_gpclient_session(cfg, paths, logger, allow_cache=True):
+    """
+    Siapkan sesi untuk gpclient (yuezk/GlobalProtect-openconnect):
+      1. Jika cache gpclient (.gpclient-cookie.json) masih ada & cocok portal -> jalankan gpclient langsung (tanpa SAML).
+      2. Jika belum ada/expired -> jalankan SAML headless dengan host-id yang cocok dengan proyeksi gpclient,
+         lalu kirim JSON SamlAuthResult ke gpclient via --cookie-on-stdin (gpclient otomatis menyimpan cache baru).
+    """
+    portal = re.sub(r"^https?://", "", (cfg.get("portal") or DEFAULT_PORTAL).strip(), flags=re.I).rstrip("/")
+    email = (cfg.get("email") or "").strip()
+    username = (cfg.get("username") or "").strip()
+    password = cfg.get("password") or ""
+    os_type = (cfg.get("os_type") or "win").strip()
+    use_cache = as_bool(cfg.get("use_cookie_cache"), True) and allow_cache
+
+    if use_cache:
+        cached = load_gpclient_cache(paths["gpclient_cache"])
+        if cached and cached.get("server", "").lower() == portal.lower():
+            age_min = max(0, int((time.time() - cached.get("saved_at", 0)) / 60))
+            logger(f"Memakai portal cookie cache gpclient (umur {age_min} menit) untuk {portal}...")
+            return {
+                "engine": "gpclient",
+                "portal_host": portal,
+                "target_host": cached.get("last_gateway") or portal,
+                "username": cached.get("username") or email or username,
+                "stdin_payload": None,
+                "use_cookie_stdin": False,
+                "source": "gpclient-cache",
+            }
+
+    seed = _runtime_host_id()
+    logger(f"Menjalankan SAML login headless ke {portal}...")
+    saml = perform_headless_saml(portal, email, username, password, os_type=os_type, logger=logger)
+    saml_user = saml.get("username") or email or username
+    prelogin_cookie = saml.get("prelogin_cookie") or None
+    portal_cookie = saml.get("portal_userauthcookie") or None
+    cas_token = saml.get("token") or None
+
+    if not prelogin_cookie and not portal_cookie and not cas_token:
+        raise AuthFlowError("SAML selesai tetapi prelogin-cookie / portal-userauthcookie / token kosong.")
+
+    payload = json.dumps({
+        "success": {
+            "username": saml_user,
+            "preloginCookie": prelogin_cookie,
+            "portalUserauthcookie": portal_cookie,
+            "token": cas_token,
+            "hostId": seed,
+        }
+    })
+    return {
+        "engine": "gpclient",
+        "portal_host": portal,
+        "target_host": portal,
+        "username": saml_user,
+        "stdin_payload": payload,
+        "use_cookie_stdin": True,
+        "source": "gpclient-saml",
+    }
+
+
+def run_vpn_loop(paths, cfg, openconnect_override=None):
+    gp_bin = None if openconnect_override else find_gpclient()
+    oc_bin = openconnect_override or find_openconnect()
+    if not gp_bin and not oc_bin:
+        log("ERROR: 'gpclient' maupun 'openconnect' belum terinstal. Jalankan: sudo bash install.sh", paths["log_file"])
+        return 1
+
+    if not os.path.isfile(paths["vpnc_script"]):
+        log(f"ERROR: vpnc-split.sh tidak ditemukan di {paths['vpnc_script']}", paths["log_file"])
+        return 1
+
+    valid_wl, wl_errors = parse_whitelist_file(paths["whitelist"])
+    for err in wl_errors:
+        log(f"Peringatan whitelist: {err}", paths["log_file"])
+    engine_label = f"gpclient ({gp_bin})" if gp_bin else f"openconnect ({oc_bin})"
+    log(f"Memuat {len(valid_wl)} IP/CIDR whitelist dari {paths['whitelist']} [engine: {engine_label}].", paths["log_file"])
+
+    os.makedirs(paths["run_dir"], exist_ok=True)
+    with open(paths["pid_file"], "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()) + "\n")
+
+    stop_requested = {"flag": False}
+    active_proc = {"proc": None}
+
+    def handle_sig(signum, _frame):
+        stop_requested["flag"] = True
+        log(f"Menerima sinyal {signum}, memutus VPN dengan bersih...", paths["log_file"])
+        p = active_proc["proc"]
+        if p and p.poll() is None:
+            try:
+                p.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    auto_reconnect = as_bool(cfg.get("auto_reconnect"), True)
+    max_retries = as_int(cfg.get("max_retries"), 10)
+    consecutive_failures = 0
+    allow_cache_next = True
+
+    try:
+        while not stop_requested["flag"]:
+            try:
+                if gp_bin:
+                    session = acquire_gpclient_session(
+                        cfg, paths, lambda m: log(m, paths["log_file"]), allow_cache=allow_cache_next
+                    )
+                else:
+                    session = acquire_session_params(
+                        cfg, paths, lambda m: log(m, paths["log_file"]), allow_cache=allow_cache_next
+                    )
+                    session["engine"] = "openconnect"
+            except AuthCredentialError as ex:
+                log(f"AUTH ERROR: {ex}", paths["log_file"])
+                return 2
+            except Exception as ex:
+                consecutive_failures += 1
+                log(f"Gagal autentikasi ({ex}).", paths["log_file"])
+                if not auto_reconnect or (max_retries > 0 and consecutive_failures >= max_retries):
+                    log(f"Berhenti setelah {consecutive_failures}x gagal.", paths["log_file"])
+                    return 1
+                wait_s = min(60, 5 * (2 ** min(consecutive_failures - 1, 4)))
+                log(f"Retry {consecutive_failures}/{max_retries if max_retries > 0 else '∞'} dalam {wait_s} detik...", paths["log_file"])
+                for _ in range(wait_s):
+                    if stop_requested["flag"]:
+                        break
+                    time.sleep(1)
+                continue
+
+            if session.get("engine") == "gpclient":
+                cmd = build_gpclient_command(
+                    gp_bin,
+                    paths["vpnc_script"],
+                    cfg,
+                    session["portal_host"],
+                    paths["gpclient_lock"],
+                    cookie_cache_path=paths["gpclient_cache"],
+                    use_cookie_stdin=session["use_cookie_stdin"],
+                )
+                stdin_data = session["stdin_payload"]
+                tag = "gp"
+                log(f"Menjalankan gpclient -> {session['portal_host']} (gateway={cfg.get('gateway', DEFAULT_GATEWAY)}, source={session['source']})...", paths["log_file"])
+            else:
+                cmd = build_openconnect_command(
+                    oc_bin,
+                    paths["vpnc_script"],
+                    cfg,
+                    session["target_host"],
+                    session["username"],
+                    session["usergroup"],
+                    authgroup=session.get("authgroup"),
+                    cookie_mode=session.get("cookie_mode", "cookie-on-stdin"),
+                )
+                stdin_data = session["cookie"]
+                tag = "oc"
+                log(f"Menjalankan openconnect -> {session['target_host']} ({session['usergroup']})...", paths["log_file"])
+
+            env = os.environ.copy()
+            env["GP_WHITELIST_FILE"] = paths["whitelist"]
+            env["GP_STATE_FILE"] = paths["state_file"]
+            env["GP_GATEWAY_HOST"] = session.get("target_host", "")
+
+            started_at = time.time()
+            was_connected = False
+            cookie_rejected = False
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                bufsize=1,
+            )
+            active_proc["proc"] = proc
+            if stdin_data is not None:
+                try:
+                    proc.stdin.write(stdin_data + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                log(f"[{tag}] {line}", paths["log_file"])
+                low = line.lower()
+                if "esp session established" in low or "configured as " in low or "split-tunnel aktif" in low or "connected to vpn" in low:
+                    was_connected = True
+                    consecutive_failures = 0
+                if (
+                    "authentication failed" in low
+                    or "invalid cookie" in low
+                    or "auth-failed" in low
+                    or ("cookie" in low and "expired" in low)
+                    or "saml auth launch" in low
+                    or "401" in low
+                ):
+                    cookie_rejected = True
+
+            rc = proc.wait()
+            active_proc["proc"] = None
+            duration = time.time() - started_at
+
+            if stop_requested["flag"]:
+                log("VPN diputuskan oleh pengguna.", paths["log_file"])
+                return 0
+
+            # Jika sebelumnya pakai cookie cache dan langsung ditolak -> hapus cache & langsung SAML ulang!
+            if "cache" in session["source"] and (cookie_rejected or (not was_connected and duration < 15)):
+                log("Cookie cache expired/ditolak. Menghapus cache dan login SAML ulang...", paths["log_file"])
+                clear_cookie_cache(paths["cookie_cache"])
+                clear_cookie_cache(paths["gpclient_cache"])
+                allow_cache_next = False
+                continue
+
+            allow_cache_next = True
+
+            if was_connected:
+                log(f"Koneksi VPN terputus setelah {int(duration)} detik (rc={rc}).", paths["log_file"])
+                consecutive_failures = 0
+                if not auto_reconnect:
+                    return rc
+                log("Auto-reconnect dalam 5 detik...", paths["log_file"])
+                for _ in range(5):
+                    if stop_requested["flag"]:
+                        break
+                    time.sleep(1)
+                continue
+
+            consecutive_failures += 1
+            if not auto_reconnect:
+                log(f"VPN client keluar (rc={rc}). Auto-reconnect nonaktif.", paths["log_file"])
+                return rc
+            if max_retries > 0 and consecutive_failures >= max_retries:
+                log(f"Batas maksimal retry ({max_retries}x) tercapai. Dihentikan.", paths["log_file"])
+                return 1
+
+            wait_s = min(60, 5 * (2 ** min(consecutive_failures - 1, 4)))
+            log(f"Gagal connect (rc={rc}, percobaan {consecutive_failures}/{max_retries if max_retries > 0 else '∞'}). Coba lagi dalam {wait_s} detik...", paths["log_file"])
+            for _ in range(wait_s):
+                if stop_requested["flag"]:
+                    break
+                time.sleep(1)
+    finally:
+        for fp in (paths["pid_file"], paths["state_file"], paths["gpclient_lock"]):
+            try:
+                if os.path.isfile(fp):
+                    os.remove(fp)
+            except OSError:
+                pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def read_state_env(path):
+    st = {}
+    if not os.path.isfile(path):
+        return st
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                st[k.strip()] = v.strip()
+    return st
+
+
+def is_pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_running_pid(pid_file):
+    if not os.path.isfile(pid_file):
+        return None
+    try:
+        pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
+        return pid if is_pid_alive(pid) else None
+    except Exception:
+        return None
+
+
+def systemd_service_installed():
+    return os.path.isfile(f"/etc/systemd/system/{SERVICE_NAME}.service")
+
+
+def cmd_init(paths):
+    cfg_path = paths["config"]
+    print(f"Menyiapkan konfigurasi di {cfg_path}")
+    portal = input("Portal URL (contoh: vpn.company.com): ").strip() or DEFAULT_PORTAL
+    gateway = input("Gateway (kosongkan untuk auto): ").strip() or DEFAULT_GATEWAY
+    email = input("Email SSO / Microsoft Entra ID: ").strip()
+    username = input("Username (ID Login): ").strip()
+    password = getpass.getpass("Password: ")
+
+    content = (
+        f"# Konfigurasi GP Split VPN Linux (chmod 600)\n"
+        f"portal={portal}\n"
+        f"gateway={gateway}\n"
+        f"email={email}\n"
+        f"username={username}\n"
+        f"password={password}\n"
+        f"use_cookie_cache=true\n"
+        f"auto_reconnect=true\n"
+        f"max_retries=10\n"
+        f"auth_mode=auto\n"
+        f"os_type=win\n"
+    )
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+    print(f"Konfigurasi tersimpan di {cfg_path} (permission 600).")
+    return 0
+
+
+def cmd_connect(paths):
+    require_root("connect")
+    pid = get_running_pid(paths["pid_file"])
+    if pid:
+        print(f"GP Split VPN sudah berjalan (PID {pid}). Gunakan 'gp-split status' atau 'gp-split stop'.")
+        return 1
+    if not os.path.isfile(paths["config"]):
+        print(f"ERROR: {paths['config']} belum ada. Salin config.conf.example atau jalankan 'sudo gp-split init'.")
+        return 1
+    cfg = parse_kv_file(paths["config"])
+    return run_vpn_loop(paths, cfg)
+
+
+def cmd_start(paths):
+    require_root("start")
+    if systemd_service_installed():
+        rc = subprocess.call(["systemctl", "start", SERVICE_NAME])
+        if rc == 0:
+            print(f"Service {SERVICE_NAME} dijalankan via systemd. Cek: sudo gp-split status / logs")
+        return rc
+
+    pid = get_running_pid(paths["pid_file"])
+    if pid:
+        print(f"GP Split VPN sudah berjalan di background (PID {pid}).")
+        return 0
+    if not os.path.isfile(paths["config"]):
+        print(f"ERROR: {paths['config']} belum ada. Jalankan 'sudo gp-split init' terlebih dahulu.")
+        return 1
+    with open(paths["log_file"], "a", encoding="utf-8") as lf:
+        p = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "connect"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=lf,
+            start_new_session=True,
+        )
+    print(f"GP Split VPN dijalankan di background (PID {p.pid}). Cek status: sudo gp-split status")
+    return 0
+
+
+def cmd_stop(paths):
+    require_root("stop")
+    if systemd_service_installed():
+        rc = subprocess.call(["systemctl", "stop", SERVICE_NAME])
+        if rc == 0:
+            print(f"Service {SERVICE_NAME} dihentikan.")
+            return 0
+    pid = get_running_pid(paths["pid_file"])
+    if not pid:
+        print("GP Split VPN tidak sedang berjalan.")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(30):
+        if not is_pid_alive(pid):
+            print("GP Split VPN berhasil dihentikan.")
+            return 0
+        time.sleep(0.2)
+    os.kill(pid, signal.SIGKILL)
+    print("GP Split VPN dihentikan paksa.")
+    return 0
+
+
+def cmd_status(paths):
+    pid = get_running_pid(paths["pid_file"])
+    st = read_state_env(paths["state_file"])
+    wl_valid, _ = parse_whitelist_file(paths["whitelist"])
+    gp = find_gpclient()
+    oc = find_openconnect()
+    cached = load_gpclient_cache(paths["gpclient_cache"]) or load_cookie_cache(paths["cookie_cache"])
+
+    print(f"GP Split VPN Linux v{APP_VERSION}")
+    print("-" * 44)
+    if gp:
+        print(f"Engine VPN         : gpclient ({gp})")
+    else:
+        print(f"Engine VPN         : {oc or 'BELUM TERINSTAL (jalankan install.sh)'}")
+    print(f"Systemd service    : {'Terpasang' if systemd_service_installed() else 'Tidak terpasang'}")
+    if pid and st.get("TUNDEV"):
+        uptime_s = max(0, int(time.time()) - int(st.get("CONNECTED_AT", "0") or "0"))
+        h, rem = divmod(uptime_s, 3600)
+        m, s = divmod(rem, 60)
+        print(f"Status             : CONNECTED (PID {pid})")
+        print(f"Interface / VPN IP : {st.get('TUNDEV')} / {st.get('VPN_IP', '-')}")
+        print(f"Gateway            : {st.get('GATEWAY', '-')}")
+        print(f"Uptime             : {h:02d}:{m:02d}:{s:02d}")
+        print(f"Route Aktif        : {st.get('ROUTE_COUNT', '0')} ({st.get('ROUTES', '-')})")
+    elif pid:
+        print(f"Status             : CONNECTING / RECONNECTING (PID {pid})")
+    else:
+        print("Status             : DISCONNECTED")
+    print(f"Whitelist Config   : {len(wl_valid)} IP/CIDR ({paths['whitelist']})")
+    if cached:
+        age_m = max(0, int((time.time() - cached.get("saved_at", 0)) / 60))
+        print(f"Cookie Cache       : Ada (umur {age_m} menit)")
+    else:
+        print("Cookie Cache       : Kosong")
+    return 0
+
+
+def cmd_reload(paths):
+    require_root("reload")
+    st = read_state_env(paths["state_file"])
+    tundev = st.get("TUNDEV")
+    if not tundev:
+        print("VPN belum terhubung (state tidak ditemukan). Whitelist akan dipakai saat connect berikutnya.")
+        return 1
+    valid, errors = parse_whitelist_file(paths["whitelist"])
+    for e in errors:
+        print(f"Peringatan: {e}", file=sys.stderr)
+    subprocess.call(["ip", "route", "flush", "dev", tundev])
+    nlb_route = st.get("NLB_ROUTE", "").strip()
+    if nlb_route:
+        subprocess.call(["ip", "route", "replace", nlb_route, "dev", tundev])
+    applied = []
+    for cidr, _ in valid:
+        rc = subprocess.call(["ip", "route", "replace", cidr, "dev", tundev])
+        if rc == 0:
+            applied.append(cidr)
+    st["ROUTE_COUNT"] = str(len(applied))
+    st["ROUTES"] = ",".join(applied)
+    with open(paths["state_file"], "w", encoding="utf-8") as f:
+        for k, v in st.items():
+            f.write(f"{k}={v}\n")
+    print(f"Whitelist live-reloaded di {tundev}: {len(applied)} route aktif ({', '.join(applied) or '-'}).")
+    return 0
+
+
+def cmd_logs(paths, follow=False):
+    if systemd_service_installed():
+        cmd = ["journalctl", "-u", SERVICE_NAME, "-n", "100", "--no-pager"]
+        if follow:
+            cmd = ["journalctl", "-u", SERVICE_NAME, "-n", "50", "-f"]
+        return subprocess.call(cmd)
+    if not os.path.isfile(paths["log_file"]):
+        print("Belum ada log.")
+        return 0
+    if follow:
+        return subprocess.call(["tail", "-n", "50", "-f", paths["log_file"]])
+    with open(paths["log_file"], "r", encoding="utf-8") as f:
+        lines = f.readlines()[-100:]
+        sys.stdout.write("".join(lines))
+    return 0
+
+
+def cmd_clear_cookie(paths):
+    r1 = clear_cookie_cache(paths["cookie_cache"])
+    r2 = clear_cookie_cache(paths["gpclient_cache"])
+    if r1 or r2:
+        print("Cookie cache dihapus.")
+    else:
+        print("Cookie cache memang kosong.")
+    return 0
+
+
+def cmd_test_auth(paths):
+    if not os.path.isfile(paths["config"]):
+        print(f"ERROR: {paths['config']} belum ada.")
+        return 1
+    cfg = parse_kv_file(paths["config"])
+    try:
+        sess = acquire_session_params(cfg, paths, lambda m: log(m), allow_cache=False)
+        print("TEST AUTH OK:")
+        print(f"  User      : {sess['username']}")
+        print(f"  Target    : {sess['target_host']}")
+        print(f"  Usergroup : {sess['usergroup']}")
+        print(f"  Source    : {sess['source']}")
+        print(f"  Cookie len: {len(sess['cookie'])} chars")
+        return 0
+    except Exception as ex:
+        print(f"TEST AUTH GAGAL: {ex}", file=sys.stderr)
+        return 1
+
+
+def cmd_install_service(paths):
+    require_root("install-service")
+    script_path = os.path.realpath(__file__)
+    unit_path = f"/etc/systemd/system/{SERVICE_NAME}.service"
+    unit = (
+        "[Unit]\n"
+        "Description=GP Split VPN (GlobalProtect Split-Tunnel Whitelist)\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={paths['root']}\n"
+        f"ExecStart=/usr/bin/python3 {script_path} connect\n"
+        "Restart=on-failure\n"
+        "RestartSec=10\n"
+        "KillSignal=SIGINT\n"
+        "TimeoutStopSec=15\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    with open(unit_path, "w", encoding="utf-8") as f:
+        f.write(unit)
+    subprocess.check_call(["systemctl", "daemon-reload"])
+    subprocess.check_call(["systemctl", "enable", SERVICE_NAME])
+    print(f"Systemd service terpasang & aktif saat boot: {unit_path}")
+    print(f"Jalankan sekarang dengan: sudo systemctl start {SERVICE_NAME}")
+    return 0
+
+
+def cmd_uninstall_service():
+    require_root("uninstall-service")
+    unit_path = f"/etc/systemd/system/{SERVICE_NAME}.service"
+    subprocess.call(["systemctl", "stop", SERVICE_NAME])
+    subprocess.call(["systemctl", "disable", SERVICE_NAME])
+    if os.path.isfile(unit_path):
+        os.remove(unit_path)
+    subprocess.call(["systemctl", "daemon-reload"])
+    print(f"Systemd service {SERVICE_NAME} dicabut.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Self-Test Suite (can run on any OS including Windows dev machine)
+# ---------------------------------------------------------------------------
+
+def run_self_tests():
+    failures = []
+
+    # 1. Whitelist parser
+    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
+        tf.write("# comment\n10.0.1.10 # SSH Internal\n198.51.100.10  app.example.com\n10.0.1.10/32 dup\n10.50.99.5/16 subnet\nbad-ip\n")
+        wl_tmp = tf.name
+    try:
+        valid, errs = parse_whitelist_file(wl_tmp)
+        cidrs = [c for c, _ in valid]
+        if cidrs != ["10.0.1.10/32", "198.51.100.10/32", "10.50.0.0/16"] or len(errs) != 1:
+            failures.append(f"whitelist parser mismatch: valid={valid} errs={errs}")
+    finally:
+        os.remove(wl_tmp)
+
+    # 2. Callback parsers (cas-as & base64 XML)
+    cb1 = parse_gp_callback_uri("globalprotectcallback:cas-as=1&un=user%40example.com&token=TOK123")
+    if cb1["username"] != "user@example.com" or cb1["token"] != "TOK123":
+        failures.append(f"cas-as callback parse failed: {cb1}")
+
+    xml_b64 = base64.b64encode(b"<data><saml-username>u1@corp</saml-username><prelogin-cookie>COOK99</prelogin-cookie></data>").decode()
+    cb2 = parse_gp_callback_uri("globalprotectcallback:" + xml_b64)
+    if cb2["username"] != "u1@corp" or cb2["prelogin_cookie"] != "COOK99":
+        failures.append(f"b64 XML callback parse failed: {cb2}")
+
+    # 3. HTML / ISAM / Form / MetaRefresh parsers
+    if extract_callback("<html>globalprotectcallback:abc&amp;x=1</html>") != "globalprotectcallback:abc&x=1":
+        failures.append("extract_callback failed")
+    if extract_isam_error('<script>if ("HPDIA0200W Authentication failed." == "") {}</script>') != "HPDIA0200W Authentication failed.":
+        failures.append("extract_isam_error failed")
+    if extract_meta_refresh('<meta http-equiv="refresh" content="0; url=globalprotectcallback:tok9">') != "globalprotectcallback:tok9":
+        failures.append("extract_meta_refresh failed")
+    forms = parse_forms("<form method='post' action='/pkmslogin.form'><input name=\"username\" value=\"\"><input name='password' value=''></form>")
+    if len(forms) != 1 or forms[0]["method"] != "POST" or len(forms[0]["inputs"]) != 2:
+        failures.append(f"parse_forms failed: {forms}")
+
+    # 4. Portal prelogin & getconfig XML parsers
+    req_b64 = base64.b64encode(b"https://login.microsoftonline.com/saml?SAMLRequest=abc").decode()
+    pre = parse_prelogin_xml(f"<prelogin-response><status>Success</status><saml-request-method>REDIRECT</saml-request-method><saml-request>{req_b64}</saml-request></prelogin-response>")
+    if pre["saml_method"] != "REDIRECT" or "login.microsoftonline.com" not in pre["saml_decoded"]:
+        failures.append(f"parse_prelogin_xml failed: {pre}")
+
+    gcfg = parse_portal_config_xml(
+        "<policy><portal-userauthcookie>PORTALCOOK8H</portal-userauthcookie>"
+        "<gateways><external><list>"
+        "<entry name='sg.gw.example.com'><description>Singapore</description></entry>"
+        "<entry name='id.gw.example.com'><description>Indonesia</description></entry>"
+        "</list></external></gateways></policy>",
+        preferred_gateway="Indonesia",
+    )
+    if gcfg["portal_userauthcookie"] != "PORTALCOOK8H" or gcfg["selected_gateway"]["host"] != "id.gw.example.com":
+        failures.append(f"parse_portal_config_xml failed: {gcfg}")
+
+    # 5. Gateway JNLP cookie parser & OpenConnect command builder (--cookie-on-stdin)
+    sample_jnlp = (
+        "<jnlp><application-desc>"
+        "<argument></argument><argument>AUTHCOOK123</argument><argument></argument>"
+        "<argument>ID-Portal</argument><argument>u1@corp</argument><argument>SAML</argument>"
+        "<argument>cfg</argument><argument>CORP</argument>"
+        + "<argument></argument>" * 7
+        + "<argument>100.127.1.2</argument>"
+        "</application-desc></jnlp>"
+    )
+    jnlp_str = parse_gateway_jnlp_cookie(sample_jnlp, "ubuntu-srv")
+    if "authcookie=AUTHCOOK123" not in jnlp_str or "user=u1%40corp" not in jnlp_str or "preferred-ip=100.127.1.2" not in jnlp_str:
+        failures.append(f"parse_gateway_jnlp_cookie failed: {jnlp_str}")
+
+    cmd = build_openconnect_command(
+        "/usr/sbin/openconnect", "/opt/gp-split-vpn/vpnc-split.sh",
+        {"os_type": "win", "extra_openconnect_args": ""},
+        "id.gw.example.com", "u1@corp", "jnlp:cookie-on-stdin",
+        cookie_mode="cookie-on-stdin",
+    )
+    if (
+        "--protocol=gp" not in cmd
+        or "--cookie-on-stdin" not in cmd
+        or f"--version-string={GP_CLIENT_VERSION}" not in cmd
+        or "--usergroup=" in " ".join(cmd)
+        or cmd[-1] != "id.gw.example.com"
+    ):
+        failures.append(f"build_openconnect_command failed: {cmd}")
+
+    gcmd = build_gpclient_command(
+        "/usr/local/bin/gpclient", "/opt/gp-split-vpn/vpnc-split.sh",
+        {"os_type": "win", "gateway": "Indonesia", "use_cookie_cache": "true", "extra_openconnect_args": ""},
+        "vpn.example.com", "/run/gp-split-vpn/gpclient.lock",
+        cookie_cache_path="/opt/gp-split-vpn/.gpclient-cookie.json",
+        use_cookie_stdin=True,
+    )
+    if (
+        gcmd[0] != "/usr/local/bin/gpclient"
+        or "--cookie-on-stdin" not in gcmd
+        or GP_CLIENT_VERSION not in gcmd
+        or gcmd[-1] != "vpn.example.com"
+    ):
+        failures.append(f"build_gpclient_command failed: {gcmd}")
+
+    if failures:
+        print("SELF-TEST FAIL:")
+        for f in failures:
+            print("  -", f)
+        return 1
+    print("SELF-TEST PASS: All 5 Linux test suites passed.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="gp-split",
+        description="Headless GlobalProtect Split-Tunnel VPN CLI (Ubuntu 22.04/24.04)",
+    )
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("init", help="Buat config.conf secara interaktif (chmod 600)")
+    sub.add_parser("connect", help="Jalankan VPN di foreground (Ctrl+C untuk stop)")
+    sub.add_parser("start", help="Jalankan VPN di background (systemd / daemon)")
+    sub.add_parser("stop", help="Putuskan koneksi VPN")
+    sub.add_parser("status", help="Lihat status koneksi, VPN IP, dan route aktif")
+    sub.add_parser("reload", help="Terapkan perubahan whitelist.conf secara live tanpa putus")
+    p_logs = sub.add_parser("logs", help="Tampilkan log koneksi")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow log secara live")
+    sub.add_parser("clear-cookie", help="Hapus cookie cache agar SAML login ulang")
+    sub.add_parser("test-auth", help="Uji SAML login & gateway discovery tanpa menyalakan tunnel")
+    sub.add_parser("install-service", help="Pasang sebagai systemd service (auto-start & auto-reconnect)")
+    sub.add_parser("uninstall-service", help="Cabut systemd service")
+    sub.add_parser("self-test", help="Jalankan unit test internal")
+
+    args = parser.parse_args()
+    paths = default_paths()
+
+    if args.command == "self-test":
+        return run_self_tests()
+    if args.command == "init":
+        return cmd_init(paths)
+    if args.command == "connect":
+        return cmd_connect(paths)
+    if args.command == "start":
+        return cmd_start(paths)
+    if args.command == "stop":
+        return cmd_stop(paths)
+    if args.command == "status":
+        return cmd_status(paths)
+    if args.command == "reload":
+        return cmd_reload(paths)
+    if args.command == "logs":
+        return cmd_logs(paths, follow=args.follow)
+    if args.command == "clear-cookie":
+        return cmd_clear_cookie(paths)
+    if args.command == "test-auth":
+        return cmd_test_auth(paths)
+    if args.command == "install-service":
+        return cmd_install_service(paths)
+    if args.command == "uninstall-service":
+        return cmd_uninstall_service()
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

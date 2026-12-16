@@ -1,0 +1,25 @@
+# Konfigurasi GP Split VPN Linux
+# Salin ke config.conf lalu set: chmod 600 config.conf (atau jalankan: sudo gp-split init)
+
+portal=vpn.example.com
+gateway=
+email=user@example.com
+username=YOUR_USERNAME
+password=YOUR_PASSWORD
+
+# Cookie cache portal (~8 jam) agar tidak SAML ulang tiap reconnect
+use_cookie_cache=true
+
+# Auto-reconnect otomatis bila terputus / rekey
+auto_reconnect=true
+# Maksimal percobaan retry berturut-turut (0 = tanpa batas)
+max_retries=10
+
+# Mode autentikasi: auto (disarankan) | gateway-cookie | portal-prelogin
+auth_mode=auto
+
+# OS profile yang dilaporkan ke GlobalProtect (win | linux)
+os_type=win
+
+# Argumen tambahan opsional (mis. --no-dtls jika UDP/ESP diblokir firewall)
+extra_openconnect_args=
