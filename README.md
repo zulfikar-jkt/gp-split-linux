@@ -1,4 +1,4 @@
-# GP Split VPN untuk Linux (`project-v`)
+# GP Split VPN untuk Linux
 
 Tool sederhana untuk menghubungkan server/PC Linux (**Ubuntu 22.04 / 24.04** atau **Debian 12+**, x86_64 & ARM64) ke VPN **GlobalProtect** dengan sistem **Split-Tunnel**.
 
@@ -13,8 +13,8 @@ Tool sederhana untuk menghubungkan server/PC Linux (**Ubuntu 22.04 / 24.04** ata
 Jalankan perintah berikut di terminal Linux Anda:
 
 ```bash
-git clone https://github.com/zulfikar-jkt/project-v.git
-cd project-v
+git clone https://github.com/zulfikar-jkt/gp-split-linux.git
+cd gp-split-linux
 sudo bash install.sh
 ```
 
